@@ -72,5 +72,8 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.9.3")
 
+    // MQTT: the plain Java Paho client (the old Paho Android service does not work on Android 12+).
+    implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
+
     testImplementation("junit:junit:4.13.2")
 }

@@ -1,6 +1,8 @@
 package com.fppzettle.terminal
 
+import android.Manifest
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +18,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import com.zettle.sdk.ZettleSDK
@@ -42,6 +45,8 @@ import java.util.UUID
  *
  * A payment screen that has been waiting for 60 minutes is closed and reopened, in case the
  * reader has dropped its connection or timed out without telling us.
+ *
+ * Status changes and approved payments are also sent to MQTT (see [MqttPublisher]).
  */
 class MainActivity : AppCompatActivity() {
 
@@ -49,17 +54,27 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startStopButton: Button
     private lateinit var loginButton: Button
     private lateinit var statusText: TextView
+    private lateinit var machineText: TextView
     private lateinit var countText: TextView
 
     private val loop = PaymentLoop
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
 
-    private var loggedIn = false
+    private var zettleConfigured = false
+
+    /** Null until the SDK has told us whether we are logged in. */
+    private var loggedIn: Boolean? = null
+
+    /** The current status message, without the countdown. */
+    private var statusMessage = ""
 
     /** When the next payment opens (elapsedRealtime), or 0 if none is scheduled. */
     private var nextLaunchAt = 0L
     private var nextLaunchMessage = ""
+
+    private var machineState = CardMachineState.STOPPED
+    private var mqttLabel = "off"
 
     private val launchRunnable = Runnable {
         nextLaunchAt = 0L
@@ -70,7 +85,7 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             if (nextLaunchAt == 0L) return
             val seconds = ((nextLaunchAt - SystemClock.elapsedRealtime() + 999) / 1000).coerceAtLeast(0)
-            setStatus("$nextLaunchMessage\nNext payment opens in ${seconds}s.")
+            statusText.text = "$nextLaunchMessage\nNext payment opens in ${seconds}s."
             handler.postDelayed(this, 1_000)
         }
     }
@@ -102,6 +117,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val bluetoothPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { BluetoothMonitor.refresh() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -110,9 +128,10 @@ class MainActivity : AppCompatActivity() {
         startStopButton = findViewById(R.id.start_stop_button)
         loginButton = findViewById(R.id.login_button)
         statusText = findViewById(R.id.status_text)
+        machineText = findViewById(R.id.machine_text)
         countText = findViewById(R.id.count_text)
 
-        amountInput.setText(prefs.getString(KEY_AMOUNT, ""))
+        amountInput.setText(prefs.getString(KEY_AMOUNT, Amounts.DEFAULT_AMOUNT))
         amountInput.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -134,14 +153,31 @@ class MainActivity : AppCompatActivity() {
             loop.running = prefs.getBoolean(KEY_LOOP_ENABLED, false)
         }
 
+        TerminalStatus.state.observe(this) { state ->
+            machineState = state
+            renderMachineStatus()
+        }
+        MqttPublisher.connection.observe(this) { connection ->
+            mqttLabel = when (connection.state) {
+                MqttPublisher.ConnectionState.DISABLED -> "off"
+                MqttPublisher.ConnectionState.CONNECTING -> "connecting"
+                MqttPublisher.ConnectionState.CONNECTED -> "connected"
+                MqttPublisher.ConnectionState.DISCONNECTED -> "not connected"
+            }
+            renderMachineStatus()
+        }
+
         val sdk = ZettleSDK.instance
-        if (sdk == null || !(application as TerminalApplication).zettleConfigured) {
+        zettleConfigured = sdk != null && (application as TerminalApplication).zettleConfigured
+        if (sdk == null || !zettleConfigured) {
             loop.running = false
-            setStatus("Zettle SDK is not configured: set zettle.clientId and rebuild (see README).")
             startStopButton.isEnabled = false
+            setStatus("Zettle SDK is not configured: set zettle.clientId and rebuild (see README).")
         } else {
             sdk.authState.observe(this) { state -> onAuthStateChanged(state is User.AuthState.LoggedIn) }
         }
+
+        requestBluetoothPermissionIfNeeded()
 
         if (loop.paymentInFlight) handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
         render()
@@ -178,6 +214,10 @@ class MainActivity : AppCompatActivity() {
     override fun onOptionsItemSelected(item: MenuItem): Boolean = when (item.itemId) {
         R.id.action_reader_settings -> {
             if (ZettleSDK.instance != null) startActivity(CardReaderAction.Settings.show(this))
+            true
+        }
+        R.id.action_mqtt_settings -> {
+            startActivity(Intent(this, MqttSettingsActivity::class.java))
             true
         }
         R.id.action_logout -> {
@@ -226,6 +266,8 @@ class MainActivity : AppCompatActivity() {
         // does not open with a half-typed amount.
         if (loop.running && !loop.paymentInFlight) {
             stopLoop("Paused while the amount is changed. Tap Start to take payments.")
+        } else {
+            reportStatus()
         }
     }
 
@@ -233,22 +275,22 @@ class MainActivity : AppCompatActivity() {
         loggedIn = isLoggedIn
         render()
         if (!isLoggedIn) {
-            if (loop.running) setStatus("Log in to Zettle to start taking payments.")
+            setStatus("Log in to Zettle to start taking payments.")
             return
         }
         val resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         if (resumed && loop.running && !loop.paymentInFlight && nextLaunchAt == 0L) {
             scheduleNextPayment(RESUME_DELAY_MS, "Logged in.")
+        } else if (!loop.running) {
+            setStatus("Ready. Tap Start to take payments.")
         }
     }
 
     private fun scheduleNextPayment(delayMs: Long, message: String) {
         cancelScheduledPayment()
         nextLaunchMessage = message
-        if (!loop.running) {
-            setStatus(message)
-            return
-        }
+        setStatus(message)
+        if (!loop.running) return
         nextLaunchAt = SystemClock.elapsedRealtime() + delayMs
         handler.postDelayed(launchRunnable, delayMs)
         handler.post(countdownTicker)
@@ -265,7 +307,7 @@ class MainActivity : AppCompatActivity() {
     private fun launchPayment() {
         if (!loop.running || loop.paymentInFlight) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return // onResume retries
-        if (!loggedIn) {
+        if (loggedIn != true) {
             setStatus("Log in to Zettle to start taking payments.")
             return // onAuthStateChanged retries
         }
@@ -319,7 +361,18 @@ class MainActivity : AppCompatActivity() {
         val outcome = when (val result = data?.zettleResult()) {
             is ZettleResult.Completed<*> -> {
                 val payment: CardPaymentResult.Completed = CardReaderAction.fromPaymentResult(result)
-                PaymentOutcome.Completed(payment.payload.amount)
+                val payload = payment.payload
+                PaymentOutcome.Completed(
+                    amount = payload.amount,
+                    details = mapOf(
+                        "reference" to payload.reference?.id,
+                        "transactionId" to payload.transactionId,
+                        "referenceNumber" to payload.referenceNumber,
+                        "cardType" to payload.cardType,
+                        "entryMode" to payload.cardPaymentEntryMode,
+                        "gratuityAmount" to payload.gratuityAmount,
+                    ),
+                )
             }
             is ZettleResult.Cancelled -> PaymentOutcome.Cancelled
             is ZettleResult.Failed -> PaymentOutcome.Failed(result.reason.javaClass.simpleName)
@@ -342,6 +395,10 @@ class MainActivity : AppCompatActivity() {
             outcome is PaymentOutcome.Completed -> {
                 loop.paymentsTaken++
                 loop.consecutiveFailures = 0
+                MqttPublisher.publishPayment(
+                    outcome.amount,
+                    outcome.details + mapOf("source" to "payment", "paymentsTaken" to loop.paymentsTaken),
+                )
                 scheduleNextPayment(AFTER_SUCCESS_DELAY_MS, "Payment of ${Amounts.format(outcome.amount)} approved.")
             }
             wasForced -> {
@@ -371,7 +428,8 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * After we close a payment screen ourselves, ask Zettle whether that payment went through
-     * anyway (a card could have been tapped at the last moment), so the count stays right.
+     * anyway (a card could have been tapped at the last moment), so it is still counted and
+     * sent to MQTT.
      */
     private fun checkClosedPayment(referenceId: String) {
         try {
@@ -379,9 +437,22 @@ class MainActivity : AppCompatActivity() {
                 if (result is ZettleResult.Completed<*>) {
                     val transaction: RetrieveResult.Completed =
                         CardReaderAction.fromRetrieveTransactionResult(result)
-                    Log.w(TAG, "Payment $referenceId completed before it was closed: ${transaction.payload.amount}")
+                    val payload = transaction.payload
+                    Log.w(TAG, "Payment $referenceId completed before it was closed: ${payload.amount}")
                     runOnUiThread {
                         loop.paymentsTaken++
+                        MqttPublisher.publishPayment(
+                            payload.amount,
+                            mapOf(
+                                "reference" to payload.referenceId,
+                                "transactionId" to payload.transactionId,
+                                "referenceNumber" to payload.referenceNumber,
+                                "cardType" to payload.cardType,
+                                "entryMode" to payload.cardPaymentEntryMode,
+                                "source" to "recovered",
+                                "paymentsTaken" to loop.paymentsTaken,
+                            ),
+                        )
                         render()
                     }
                 }
@@ -391,23 +462,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ---- UI ------------------------------------------------------------------------------
+    // ---- UI and status -------------------------------------------------------------------
 
     private fun currentAmount(): Long? = Amounts.toMinorUnits(amountInput.text.toString())
 
+    private fun currentPhase(): LoopPhase = when {
+        !zettleConfigured -> LoopPhase.NOT_CONFIGURED
+        loggedIn == false -> LoopPhase.LOGGED_OUT
+        !loop.running -> LoopPhase.STOPPED
+        loop.paymentInFlight -> LoopPhase.PAYMENT_OPEN
+        else -> LoopPhase.STARTING
+    }
+
+    /** Sends the loop's current state to [TerminalStatus] (and so to MQTT if it changed). */
+    private fun reportStatus() {
+        TerminalStatus.setLoop(currentPhase(), statusMessage, currentAmount())
+    }
+
     private fun render() {
         startStopButton.setText(if (loop.running) R.string.stop else R.string.start)
-        loginButton.visibility = if (loggedIn || ZettleSDK.instance == null) View.GONE else View.VISIBLE
+        loginButton.visibility = if (loggedIn == false) View.VISIBLE else View.GONE
         countText.text = getString(R.string.payments_taken, loop.paymentsTaken)
+        reportStatus()
+    }
+
+    private fun renderMachineStatus() {
+        machineText.text = getString(R.string.machine_status, machineState.replace('_', ' '), mqttLabel)
     }
 
     private fun setStatus(message: String) {
+        statusMessage = message
         statusText.text = message
+        reportStatus()
     }
 
     private fun hideKeyboard() {
         getSystemService(InputMethodManager::class.java)
             ?.hideSoftInputFromWindow(amountInput.windowToken, 0)
+    }
+
+    /** Lets the status report the reader's Bluetooth link (Android 12+). */
+    private fun requestBluetoothPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !BluetoothMonitor.hasConnectPermission()) {
+            bluetoothPermission.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        }
     }
 
     private companion object {

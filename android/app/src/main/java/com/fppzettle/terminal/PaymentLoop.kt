@@ -23,7 +23,8 @@ object PaymentLoop {
 }
 
 sealed interface PaymentOutcome {
-    data class Completed(val amount: Long) : PaymentOutcome
+    /** [details] are extra fields for the MQTT payment event (transaction ID, card type, ...). */
+    data class Completed(val amount: Long, val details: Map<String, Any?> = emptyMap()) : PaymentOutcome
     data object Cancelled : PaymentOutcome
     data class Failed(val reason: String) : PaymentOutcome
 

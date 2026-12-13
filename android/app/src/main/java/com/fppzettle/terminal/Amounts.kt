@@ -7,6 +7,11 @@ object Amounts {
 
     private const val FRACTION_DIGITS = 2
 
+    /** The Zettle account's currency, reported in MQTT messages. Change it if yours differs. */
+    const val CURRENCY_CODE = "GBP"
+
+    const val DEFAULT_AMOUNT = "3.00"
+
     /** Returns the amount in minor units, or null if the text is not a positive amount. */
     fun toMinorUnits(text: String): Long? {
         var cleaned = text.trim()

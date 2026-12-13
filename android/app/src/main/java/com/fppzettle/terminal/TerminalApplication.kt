@@ -20,7 +20,10 @@ class TerminalApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(KeepScreenOn)
+        registerActivityLifecycleCallbacks(SdkScreenTracker)
         configureZettle()
+        MqttPublisher.configure(MqttSettingsStore(this).load())
+        BluetoothMonitor.start(this)
     }
 
     private fun configureZettle() {

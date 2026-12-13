@@ -4,6 +4,9 @@
         android:id="@+id/action_reader_settings"
         android:title="@string/menu_reader_settings" />
     <item
+        android:id="@+id/action_mqtt_settings"
+        android:title="@string/menu_mqtt_settings" />
+    <item
         android:id="@+id/action_logout"
         android:title="@string/menu_logout" />
 </menu>

@@ -5,6 +5,12 @@
     <!-- Bluetooth/location permissions for the card reader are declared by the Zettle SDK's own
          manifest and requested by its UI when pairing. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- MQTT. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 12+: lets the app see the reader's name and connect/disconnect events for the
+         MQTT status. The SDK also asks for it when pairing. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <application
         android:name=".TerminalApplication"
@@ -27,6 +33,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".MqttSettingsActivity"
+            android:label="@string/mqtt_title"
+            android:parentActivityName=".MainActivity"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- Receives the Zettle OAuth redirect (<scheme>://<host>) after login. -->
         <activity
