@@ -77,6 +77,13 @@ You will also be able to see Today/Yesterday/This Week and This Month totals. Th
 
 ![](./img/status-page.png)
 
+## Android payment terminal app
+
+The [`android/`](./android) folder has a companion Android app. It drives a Zettle Card Reader 2
+over Bluetooth using the Zettle Android SDK. You set an amount once, and it keeps the reader ready
+for the next card, opening a new payment as soon as each one finishes. See
+[android/README.md](./android/README.md).
+
 ## Privacy Policy
 
 ### What We Collect
